@@ -79,8 +79,9 @@ Valid service names are `sonarr`, `radarr`, `lidarr`, `prowlarr`,
 ### Agent behaviour
 
 - `ALLOW_DESTRUCTIVE=false` hides every tool that deletes downloads or library
-  files (`*_delete_queue_item`, `radarr_delete_movie_file`,
-  `sonarr_delete_episode_file`, `qbt_delete`, `rdt_delete`, `sab_delete_job`).
+  files (`*_delete_queue_item`, `radarr_delete_movie_file`, `radarr_delete_movie`,
+  `sonarr_delete_episode_file`, `sonarr_delete_series`, `qbt_remove_torrent`,
+  `qbt_remove_torrent_and_files`, `rdt_delete`, `sab_delete_job`, `seerr_delete_request`).
   Default `true`.
 - `INSTRUCTION_PRESETS` appends opt-in workflow guidance to the server
   instructions. Available: `hun-ncore` (Hungarian dual-audio releases from nCore:
@@ -361,6 +362,7 @@ when an enabled service is broken. Add `--json` for scripts. In Docker:
 | `sonarr_list_episodes` | List episodes with monitored state and file status (`only=unmonitored` / `missing`) |
 | `sonarr_set_episode_monitoring` | Monitor/unmonitor individual episodes or a whole season |
 | `sonarr_delete_episode_file` | Delete an episode file so it can be re-downloaded (`blocklist=true` also blocklists the release it came from) |
+| `sonarr_delete_series` | Remove a series, keeping its files unless `delete_files=True`; optional import list exclusion |
 | `sonarr_search_missing` | Search missing episodes for one series or all |
 | `sonarr_update_series` | Change a series' quality profile or monitored status |
 | `sonarr_list_quality_profiles` | List quality profiles |
@@ -388,6 +390,7 @@ when an enabled service is broken. Add `--json` for scripts. In Docker:
 | `radarr_queue` | Show current download queue |
 | `radarr_delete_queue_item` | Remove an item from the queue (optionally blocklist) |
 | `radarr_delete_movie_file` | Delete a movie's file so it can be re-downloaded (`blocklist=true` also blocklists the release it came from) |
+| `radarr_delete_movie` | Remove a movie, keeping its files unless `delete_files=True`; optional import exclusion |
 | `radarr_search_missing` | Search specific movies, or all monitored missing movies |
 | `radarr_releases` | Interactive search: list the releases Radarr finds for a movie (filterable) |
 | `radarr_grab_release` | Grab one of those releases; Radarr downloads and imports it itself |
@@ -431,6 +434,10 @@ when an enabled service is broken. Add `--json` for scripts. In Docker:
 | `prowlarr_search` | Search across indexers for releases |
 | `prowlarr_grab` | Send a result from the last search to qBittorrent |
 | `prowlarr_health` | Check system health warnings |
+| `prowlarr_list_applications` | List all configured applications (Radarr, Sonarr, Lidarr) |
+| `prowlarr_sync_applications` | Trigger a full indexer sync to all connected Servarr apps |
+| `prowlarr_test_applications` | Test connection to configured Servarr applications |
+| `prowlarr_indexer_stats` | Get aggregated query and grab statistics for all indexers |
 
 ### qBittorrent (Downloads)
 
@@ -443,8 +450,24 @@ when an enabled service is broken. Add `--json` for scripts. In Docker:
 | `qbt_add_torrent_file` | Add a .torrent from a local path, http(s) URL, or base64 content |
 | `qbt_pause` | Pause a torrent |
 | `qbt_resume` | Resume a torrent |
-| `qbt_delete` | Delete a torrent (optionally with files) |
+| `qbt_remove_torrent` | Remove a torrent, keeping its files |
+| `qbt_remove_torrent_and_files` | Remove a torrent and delete its files |
 | `qbt_transfer_info` | Global transfer statistics |
+| `qbt_set_category` | Set or change the category of a torrent |
+| `qbt_list_categories` | List all configured categories and save paths |
+| `qbt_create_category` | Create a new category with optional save path |
+| `qbt_torrent_files` | List all files inside a torrent with size and priority |
+| `qbt_torrent_trackers` | Inspect trackers, seeds, peers, and status |
+| `qbt_recheck` | Force recheck torrent data integrity |
+| `qbt_reannounce` | Force reannounce torrent to all trackers |
+| `qbt_list_tags` | List all configured tags |
+| `qbt_add_tags` | Add tags to torrents |
+| `qbt_remove_tags` | Remove tags from torrents |
+
+> **Upgrading from 0.1.x:** `qbt_delete` was split into `qbt_remove_torrent` (keeps
+> the files) and `qbt_remove_torrent_and_files` (deletes them), so a client can
+> gate the two actions separately by tool name. Update any allow-list or prompt
+> rule that pins `qbt_delete`.
 
 ### SABnzbd (Usenet Downloads)
 
@@ -495,9 +518,10 @@ Sonarr/Radarr.
 | Tool | Description |
 |------|-------------|
 | `seerr_search` | Search movies and TV shows, returns TMDB IDs |
-| `seerr_request_movie` | Request a movie by TMDB ID |
-| `seerr_request_tv` | Request a TV show by TMDB ID, with optional season selection |
+| `seerr_request_movie` | Request a movie by TMDB ID, with an optional quality profile name (default: Seerr's own) |
+| `seerr_request_tv` | Request a TV show by TMDB ID, with optional season selection and quality profile name (default: Seerr's own) |
 | `seerr_list_requests` | List requests, filterable by status |
+| `seerr_delete_request` | Delete a request |
 | `seerr_request_status` | Get the status of a specific request |
 
 ### RomM (ROM Library)
@@ -747,6 +771,12 @@ tools using the configured service credentials.
 - Credentials are kept out of logs and tool output: request URLs are not
   logged (some APIs put the key in the query string), and `apikey=`-style
   values plus every configured key/password (6+ characters) are masked as `***`.
+
+## Contributors
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md). Pull requests are merged rather than
+squashed, so contributors keep authorship of their commits, and ported or
+reworked work carries a `Co-Authored-By:` trailer.
 
 ## License
 

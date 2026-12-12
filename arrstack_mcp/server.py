@@ -17,7 +17,7 @@ import copy
 import logging
 import binascii
 from datetime import datetime, timezone
-from urllib.parse import urlparse, parse_qs, unquote, urljoin
+from urllib.parse import urlparse, parse_qs, quote, unquote, urljoin
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -216,10 +216,14 @@ INSTRUCTION_PRESET_TEXT = {
 DESTRUCTIVE_TOOLS = frozenset({
     "sonarr_delete_queue_item",
     "sonarr_delete_episode_file",
+    "sonarr_delete_series",
     "radarr_delete_queue_item",
     "radarr_delete_movie_file",
+    "radarr_delete_movie",
     "lidarr_delete_queue_item",
-    "qbt_delete",
+    "seerr_delete_request",
+    "qbt_remove_torrent",
+    "qbt_remove_torrent_and_files",
     "rdt_delete",
     "sab_delete_job",
 })
@@ -1915,6 +1919,37 @@ def sonarr_delete_episode_file(episode_file_id: int, blocklist: bool = False, ke
 
 
 @mcp.tool()
+def sonarr_delete_series(
+    series_id: int, delete_files: bool = False, add_import_list_exclusion: bool = False
+) -> str:
+    """Remove a series from Sonarr, optionally deleting its files and blocking re-import.
+
+    Args:
+        series_id: Sonarr series ID (use sonarr_list_series to find it).
+        delete_files: If True, also delete the series' files from disk. Defaults
+            to False, which removes the series from Sonarr but keeps the files.
+        add_import_list_exclusion: If True, add the series to the import list exclusions so lists won't re-add it.
+    """
+    if series_id <= 0:
+        return "Invalid series_id."
+    result = _sonarr(
+        f"/series/{series_id}",
+        method="DELETE",
+        params={
+            "deleteFiles": str(delete_files).lower(),
+            "addImportListExclusion": str(add_import_list_exclusion).lower(),
+        },
+    )
+    if isinstance(result, str):
+        return f"❌ Failed to delete series: {result}"
+    return (
+        f"✅ Removed series (id: {series_id})."
+        + (" Files deleted." if delete_files else " Files kept.")
+        + (" Added to import list exclusions." if add_import_list_exclusion else "")
+    )
+
+
+@mcp.tool()
 def sonarr_search_missing(series_id: int = 0) -> str:
     """Trigger a search for missing episodes in Sonarr.
 
@@ -2797,6 +2832,37 @@ def radarr_delete_movie_file(movie_id: int, blocklist: bool = False, keep_monito
 
 
 @mcp.tool()
+def radarr_delete_movie(
+    movie_id: int, delete_files: bool = False, add_import_exclusion: bool = False
+) -> str:
+    """Remove a movie from Radarr, optionally deleting its files and blocking re-import.
+
+    Args:
+        movie_id: Radarr movie ID (use radarr_list_movies or radarr_get_movie to find it).
+        delete_files: If True, also delete the movie's files from disk. Defaults
+            to False, which removes the movie from Radarr but keeps the files.
+        add_import_exclusion: If True, add the movie to the import exclusion list so lists won't re-add it.
+    """
+    if movie_id <= 0:
+        return "Invalid movie_id."
+    result = _radarr(
+        f"/movie/{movie_id}",
+        method="DELETE",
+        params={
+            "deleteFiles": str(delete_files).lower(),
+            "addImportExclusion": str(add_import_exclusion).lower(),
+        },
+    )
+    if isinstance(result, str):
+        return f"❌ Failed to delete movie: {result}"
+    return (
+        f"✅ Removed movie (id: {movie_id})."
+        + (" Files deleted." if delete_files else " Files kept.")
+        + (" Added to import exclusions." if add_import_exclusion else "")
+    )
+
+
+@mcp.tool()
 def radarr_update_movie(
     movie_id: int,
     quality_profile_id: int = -1,
@@ -3600,6 +3666,107 @@ def prowlarr_health() -> str:
     return "\n".join(lines)
 
 
+@mcp.tool()
+def prowlarr_list_applications() -> str:
+    """List all configured applications (Radarr, Sonarr, Lidarr, etc.) connected to Prowlarr."""
+    data = _prowlarr("/applications")
+    if isinstance(data, str):
+        return data
+    if not data:
+        return "No applications configured in Prowlarr."
+    lines = []
+    for app in data:
+        app_id = app.get("id", "?")
+        name = app.get("name", "?")
+        impl = app.get("implementationName", "")
+        sync = app.get("syncLevel", "?")
+        base_url = ""
+        for f in app.get("fields", []):
+            if f.get("name") in ("baseUrl", "prowlarrUrl"):
+                base_url = f.get("value", "")
+                break
+        url_str = f" — {base_url}" if base_url else ""
+        lines.append(f"• [{app_id}] {name} ({impl}) [sync: {sync}]{url_str}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def prowlarr_sync_applications() -> str:
+    """Trigger a full indexer sync from Prowlarr to all connected Servarr apps.
+
+    Prowlarr's sync command has no per-application target; it always syncs
+    every application (the same as "Sync App Indexers" in the UI).
+    """
+    result = _prowlarr(
+        "/command", method="POST", json={"name": "ApplicationIndexerSync", "forceSync": True}
+    )
+    if isinstance(result, str):
+        return result
+    return "🔄 Application indexer sync triggered for all applications."
+
+
+def _prowlarr_test_ok(result) -> bool:
+    # POST /applications/test answers a JSON "{}" on success; the request
+    # helper returns any other string on failure (HTTP 400 carries the
+    # validation errors).
+    return not isinstance(result, str) or result.strip() in ("", "{}")
+
+
+@mcp.tool()
+def prowlarr_test_applications(application_id: int = 0) -> str:
+    """Test connection to configured Servarr applications.
+
+    Args:
+        application_id: Optional application ID to test (0 = test all applications).
+    """
+    if application_id > 0:
+        app = _prowlarr(f"/applications/{application_id}")
+        if isinstance(app, str):
+            return app
+        result = _prowlarr("/applications/test", method="POST", json=app)
+        if not _prowlarr_test_ok(result):
+            return f"❌ Application {application_id} test failed: {result}"
+        return f"✅ Application {application_id} connection test passed."
+
+    apps = _prowlarr("/applications")
+    if isinstance(apps, str):
+        return apps
+    if not apps:
+        return "No applications configured."
+    results = []
+    for app in apps:
+        app_id = app.get("id")
+        app_name = app.get("name", f"App {app_id}")
+        res = _prowlarr("/applications/test", method="POST", json=app)
+        if not _prowlarr_test_ok(res):
+            results.append(f"❌ [{app_id}] {app_name} — {res}")
+        else:
+            results.append(f"✅ [{app_id}] {app_name} — OK")
+    return "\n".join(results)
+
+
+@mcp.tool()
+def prowlarr_indexer_stats() -> str:
+    """Get aggregated query and grab statistics for all Prowlarr indexers."""
+    data = _prowlarr("/indexerstats")
+    if isinstance(data, str):
+        return data
+    stats = data.get("indexers", []) if isinstance(data, dict) else data
+    if not stats:
+        return "No indexer statistics available."
+    lines = []
+    for s in stats:
+        name = s.get("indexerName", f"ID {s.get('indexerId', '?')}")
+        queries = s.get("numberOfQueries", 0)
+        grabs = s.get("numberOfGrabs", 0)
+        failed = s.get("numberOfFailedQueries", 0)
+        avg_time = s.get("averageResponseTime", 0)
+        lines.append(
+            f"• {name}: {queries} queries, {grabs} grabs, {failed} failed (avg {avg_time}ms)"
+        )
+    return "\n".join(lines)
+
+
 # ════════════════════════════════════════════════════════════════
 #  qBittorrent Tools
 # ════════════════════════════════════════════════════════════════
@@ -3935,7 +4102,9 @@ def qbt_torrent_trackers(torrent_hash: str) -> str:
     Args:
         torrent_hash: The info hash of the torrent (from qbt_list_torrents).
     """
-    trackers = _qbt("/torrents/trackers", params={"hash": torrent_hash})
+    if not torrent_hash.strip():
+        return "❌ No torrent hash given."
+    trackers = _qbt("/torrents/trackers", params={"hash": torrent_hash.strip()})
     if isinstance(trackers, str):
         return trackers
     if not trackers:
@@ -4074,14 +4243,7 @@ def qbt_resume(torrent_hash: str) -> str:
     return f"❌ Resume failed: {result}"
 
 
-@mcp.tool()
-def qbt_delete(torrent_hash: str, delete_files: bool = False) -> str:
-    """Delete a torrent from qBittorrent.
-
-    Args:
-        torrent_hash: Hash of the torrent to delete (or "hash1|hash2").
-        delete_files: If True, also delete downloaded files from disk.
-    """
+def _qbt_remove(torrent_hash: str, delete_files: bool) -> str:
     if not torrent_hash.strip():
         return "❌ No torrent hash given."
     result = _qbt(
@@ -4090,8 +4252,28 @@ def qbt_delete(torrent_hash: str, delete_files: bool = False) -> str:
         data={"hashes": torrent_hash.strip(), "deleteFiles": str(delete_files).lower()},
     )
     if not _action_ok(result):
-        return f"❌ Delete failed: {result}"
-    return "🗑️ Deleted." + (" (files removed)" if delete_files else " (files kept)")
+        return f"❌ Remove failed: {result}"
+    return "🗑️ Removed." + (" (files removed)" if delete_files else " (files kept)")
+
+
+@mcp.tool()
+def qbt_remove_torrent(torrent_hash: str) -> str:
+    """Remove a torrent from qBittorrent but keep the downloaded files on disk.
+
+    Args:
+        torrent_hash: Hash of the torrent to remove (or "hash1|hash2").
+    """
+    return _qbt_remove(torrent_hash, delete_files=False)
+
+
+@mcp.tool()
+def qbt_remove_torrent_and_files(torrent_hash: str) -> str:
+    """Remove a torrent from qBittorrent and delete its downloaded files from disk.
+
+    Args:
+        torrent_hash: Hash of the torrent to remove (or "hash1|hash2").
+    """
+    return _qbt_remove(torrent_hash, delete_files=True)
 
 
 @mcp.tool()
@@ -4108,6 +4290,163 @@ def qbt_transfer_info() -> str:
             f"DHT nodes: {info.get('dht_nodes', 0)}"
         )
     return str(info)
+
+
+@mcp.tool()
+def qbt_set_category(torrent_hash: str, category: str = "") -> str:
+    """Set or change the category of an existing torrent in qBittorrent.
+
+    Args:
+        torrent_hash: The info hash of the torrent (or pipe-separated hashes).
+        category: The category name to assign (empty string to remove category).
+    """
+    if not torrent_hash.strip():
+        return "❌ No torrent hash given."
+    result = _qbt(
+        "/torrents/setCategory",
+        method="POST",
+        data={"hashes": torrent_hash.strip(), "category": category.strip()},
+    )
+    if not _action_ok(result):
+        return f"❌ Failed to set category: {result}"
+    cat_str = f"'{category.strip()}'" if category.strip() else "(none)"
+    return f"✅ Category set to {cat_str} for torrent {torrent_hash.strip()}."
+
+
+@mcp.tool()
+def qbt_list_categories() -> str:
+    """List all configured categories and their download save paths in qBittorrent."""
+    cats = _qbt("/torrents/categories")
+    if isinstance(cats, str):
+        return cats
+    if not cats:
+        return "No categories configured in qBittorrent."
+    lines = []
+    for name, details in sorted(cats.items()):
+        save_path = details.get("savePath", "(default)") if isinstance(details, dict) else str(details)
+        lines.append(f"• {name} → {save_path}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def qbt_create_category(category: str, save_path: str = "") -> str:
+    """Create a new category in qBittorrent with an optional save path.
+
+    Args:
+        category: Name of the category to create.
+        save_path: Optional dedicated download directory for this category.
+    """
+    cat = category.strip()
+    if not cat:
+        return "❌ Category name cannot be empty."
+    data = {"category": cat, "savePath": save_path.strip()}
+    result = _qbt("/torrents/createCategory", method="POST", data=data)
+    if not _action_ok(result):
+        return f"❌ Failed to create category: {result}"
+    path_info = f" with path '{save_path.strip()}'" if save_path.strip() else ""
+    return f"✅ Category '{cat}' created successfully{path_info}."
+
+
+@mcp.tool()
+def qbt_torrent_files(torrent_hash: str) -> str:
+    """List all files inside a torrent with their size, progress, and priority.
+
+    Args:
+        torrent_hash: The info hash of the torrent.
+    """
+    if not torrent_hash.strip():
+        return "❌ No torrent hash given."
+    files = _qbt("/torrents/files", params={"hash": torrent_hash.strip()})
+    if isinstance(files, str):
+        return files
+    if not files:
+        return f"No files found for torrent {torrent_hash.strip()}."
+    lines = []
+    for f in files:
+        idx = f.get("index", "?")
+        name = f.get("name", "?")
+        size = _format_size(f.get("size", 0))
+        prog = f.get("progress", 0) * 100
+        prio = f.get("priority", "?")
+        lines.append(f"[{idx}] {name} — {size} ({prog:.1f}%) [prio: {prio}]")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def qbt_recheck(torrent_hash: str) -> str:
+    """Force recheck torrent data integrity.
+
+    Args:
+        torrent_hash: Hash of the torrent to recheck (or pipe-separated hashes).
+    """
+    if not torrent_hash.strip():
+        return "❌ No torrent hash given."
+    result = _qbt("/torrents/recheck", method="POST", data={"hashes": torrent_hash.strip()})
+    if not _action_ok(result):
+        return f"❌ Recheck failed: {result}"
+    return f"🔄 Recheck triggered for torrent {torrent_hash.strip()}."
+
+
+@mcp.tool()
+def qbt_reannounce(torrent_hash: str) -> str:
+    """Force reannounce torrent to all trackers.
+
+    Args:
+        torrent_hash: Hash of the torrent to reannounce (or pipe-separated hashes).
+    """
+    if not torrent_hash.strip():
+        return "❌ No torrent hash given."
+    result = _qbt("/torrents/reannounce", method="POST", data={"hashes": torrent_hash.strip()})
+    if not _action_ok(result):
+        return f"❌ Reannounce failed: {result}"
+    return f"📡 Reannounce triggered for torrent {torrent_hash.strip()}."
+
+
+@mcp.tool()
+def qbt_list_tags() -> str:
+    """List all tags configured in qBittorrent."""
+    tags = _qbt("/torrents/tags")
+    if isinstance(tags, str):
+        return tags
+    if not tags:
+        return "No tags configured in qBittorrent."
+    return "Tags: " + ", ".join(tags)
+
+
+@mcp.tool()
+def qbt_add_tags(torrent_hashes: str, tags: str) -> str:
+    """Add one or more tags (comma-separated) to torrents (pipe-separated hashes).
+
+    Args:
+        torrent_hashes: Torrent hash or pipe-separated hashes (e.g. "hash1|hash2").
+        tags: Comma-separated list of tags to add.
+    """
+    if not torrent_hashes.strip():
+        return "❌ No torrent hashes given."
+    if not tags.strip():
+        return "❌ No tags given."
+    result = _qbt("/torrents/addTags", method="POST", data={"hashes": torrent_hashes.strip(), "tags": tags.strip()})
+    if not _action_ok(result):
+        return f"❌ Failed to add tags: {result}"
+    return f"🏷️ Added tag(s) '{tags.strip()}' to torrent(s)."
+
+
+@mcp.tool()
+def qbt_remove_tags(torrent_hashes: str, tags: str) -> str:
+    """Remove one or more tags (comma-separated) from torrents (pipe-separated hashes).
+
+    Args:
+        torrent_hashes: Torrent hash or pipe-separated hashes (e.g. "hash1|hash2").
+        tags: Comma-separated list of tags to remove.
+    """
+    if not torrent_hashes.strip():
+        return "❌ No torrent hashes given."
+    if not tags.strip():
+        return "❌ No tags given."
+    result = _qbt("/torrents/removeTags", method="POST", data={"hashes": torrent_hashes.strip(), "tags": tags.strip()})
+    if not _action_ok(result):
+        return f"❌ Failed to remove tags: {result}"
+    return f"🏷️ Removed tag(s) '{tags.strip()}' from torrent(s)."
 
 
 # ════════════════════════════════════════════════════════════════
@@ -4473,7 +4812,9 @@ def seerr_search(term: str) -> str:
     """Search Seerr for movies and TV shows. Returns title, year, media type,
     TMDB ID, and overview — use the TMDB ID with seerr_request_movie /
     seerr_request_tv to request it."""
-    data = _seerr("/search", params={"query": term})
+    # httpx's `params=` encodes spaces as "+", which Seerr's /search rejects
+    # ("must be url encoded"); encode the term ourselves (%20) into the path.
+    data = _seerr(f"/search?query={quote(term, safe='')}")
     if isinstance(data, str):
         return data
     lines = []
@@ -4491,30 +4832,77 @@ def seerr_search(term: str) -> str:
     return "\n".join(lines) or "No results found."
 
 
+def _seerr_resolve_profile(kind: str, quality: str):
+    """Map a quality profile name to (serverId, profileId) via Seerr's default server.
+
+    Prefers the default non-4K server, then falls back to the default 4K one, so
+    a setup whose only Radarr/Sonarr is 4K still resolves a profile name.
+    Returns an error string when the lookup fails or the name is unknown.
+    """
+    servers = _seerr(f"/service/{kind}")
+    if isinstance(servers, str):
+        return servers
+    chosen = next((s for s in servers if s.get("isDefault") and not s.get("is4k")), None)
+    if chosen is None:
+        chosen = next((s for s in servers if s.get("isDefault")), None)
+    if chosen is None:
+        return f"❌ Seerr has no default {kind} server configured."
+    server_id = chosen.get("id")
+    if server_id is None:
+        return f"❌ Seerr returned a {kind} server without an id."
+    detail = _seerr(f"/service/{kind}/{server_id}")
+    if isinstance(detail, str):
+        return detail
+    profiles = detail.get("profiles") or []
+    wanted = quality.strip().lower()
+    for profile in profiles:
+        if profile.get("id") is None:
+            continue
+        if str(profile.get("name", "")).lower() == wanted:
+            return server_id, profile["id"]
+    valid = ", ".join(str(p.get("name", "?")) for p in profiles) or "none"
+    return f"❌ Unknown quality '{quality}'. Valid quality profiles: {valid}"
+
+
 @mcp.tool()
-def seerr_request_movie(tmdb_id: int) -> str:
+def seerr_request_movie(tmdb_id: int, quality: str = "") -> str:
     """Request a movie in Seerr by its TMDB ID. Use seerr_search to find the TMDB ID first.
 
     Args:
         tmdb_id: The TMDB ID of the movie.
+        quality: Name of a Radarr quality profile (case-insensitive). An unknown
+            name returns the valid names. Leave empty (default) to let Seerr use
+            the quality profile configured on its default server.
     """
     if tmdb_id <= 0:
         return "Invalid tmdb_id."
-    data = _seerr("/request", method="POST", json={"mediaType": "movie", "mediaId": tmdb_id})
+    body = {"mediaType": "movie", "mediaId": tmdb_id}
+    if quality.strip():
+        resolved = _seerr_resolve_profile("radarr", quality)
+        if isinstance(resolved, str):
+            return resolved
+        body["serverId"], body["profileId"] = resolved
+    data = _seerr("/request", method="POST", json=body)
     if isinstance(data, str):
         return data
     status = data.get("status", "?")
-    return f"✅ Requested movie (tmdbId: {tmdb_id}). Request id: {data.get('id', '?')}, status: {status}."
+    return (
+        f"✅ Requested movie (tmdbId: {tmdb_id}, quality: {quality.strip() or 'Seerr default'}). "
+        f"Request id: {data.get('id', '?')}, status: {status}."
+    )
 
 
 @mcp.tool()
-def seerr_request_tv(tmdb_id: int, seasons: str = "all") -> str:
+def seerr_request_tv(tmdb_id: int, seasons: str = "all", quality: str = "") -> str:
     """Request a TV show in Seerr by its TMDB ID. Use seerr_search to find the TMDB ID first.
 
     Args:
         tmdb_id: The TMDB ID of the show.
         seasons: "all" for every season, or a comma-separated list of season
             numbers (e.g. "1,2,3").
+        quality: Name of a Sonarr quality profile (case-insensitive). An unknown
+            name returns the valid names. Leave empty (default) to let Seerr use
+            the quality profile configured on its default server.
     """
     if tmdb_id <= 0:
         return "Invalid tmdb_id."
@@ -4527,15 +4915,21 @@ def seerr_request_tv(tmdb_id: int, seasons: str = "all") -> str:
             return "Invalid seasons. Use \"all\" or a comma-separated list like \"1,2,3\"."
         if not season_payload:
             return "Invalid seasons. Use \"all\" or a comma-separated list like \"1,2,3\"."
-    data = _seerr(
-        "/request",
-        method="POST",
-        json={"mediaType": "tv", "mediaId": tmdb_id, "seasons": season_payload},
-    )
+    body = {"mediaType": "tv", "mediaId": tmdb_id, "seasons": season_payload}
+    if quality.strip():
+        resolved = _seerr_resolve_profile("sonarr", quality)
+        if isinstance(resolved, str):
+            return resolved
+        body["serverId"], body["profileId"] = resolved
+    data = _seerr("/request", method="POST", json=body)
     if isinstance(data, str):
         return data
     status = data.get("status", "?")
-    return f"✅ Requested TV show (tmdbId: {tmdb_id}, seasons: {seasons}). Request id: {data.get('id', '?')}, status: {status}."
+    return (
+        f"✅ Requested TV show (tmdbId: {tmdb_id}, seasons: {seasons}, "
+        f"quality: {quality.strip() or 'Seerr default'}). "
+        f"Request id: {data.get('id', '?')}, status: {status}."
+    )
 
 
 @mcp.tool()
@@ -4559,6 +4953,21 @@ def seerr_list_requests(filter: str = "pending") -> str:
             f"| requested by: {r.get('requestedBy', {}).get('displayName', '?')}"
         )
     return "\n".join(lines) or f"No {filter} requests."
+
+
+@mcp.tool()
+def seerr_delete_request(request_id: int) -> str:
+    """Delete a Seerr request.
+
+    Args:
+        request_id: Seerr request ID (use seerr_list_requests to find it).
+    """
+    if request_id <= 0:
+        return "Invalid request_id."
+    result = _seerr(f"/request/{request_id}", method="DELETE")
+    if isinstance(result, str):
+        return f"❌ Failed to delete request: {result}"
+    return f"✅ Deleted request (id: {request_id})."
 
 
 @mcp.tool()
