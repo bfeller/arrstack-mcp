@@ -42,7 +42,7 @@ class SonarrDeleteBlocklistTests(unittest.TestCase):
         with patch("arrstack_mcp.server._sonarr", side_effect=call):
             out = server.sonarr_delete_episode_file(10005)
         self.assertIn("✅ Deleted", out)
-        self.assertEqual(calls, [("DELETE", "/episodefile/10005")])
+        self.assertEqual(calls, [("GET", "/episode"), ("DELETE", "/episodefile/10005")])
 
     def test_blocklist_marks_the_files_grab_failed_after_delete(self):
         call, calls = fake_sonarr(SINGLE)
